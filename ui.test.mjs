@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { activate, BACKGROUND_FROM_INPUT, PY_MEMORY, gpuMemoryHint, memoryModeNote, INPUT_ORIENTATION, PY_ORIENT, PY_ENV, PY_PROBE, buildProbeScript, installCommand, missingPackages, NOT_YET, PROMPTS, RAN, buildPrompt, parsePoints, promptProblem, roiToLps, vistaLabelOptions, REFRESH_PY, ZOO, channelPlan, loadKeysOf, LABEL_NAMES, settingFields, settingOverrides, buildScript, classify, colorFor, judge, labelTable, mapSlices, parseNpy, reorderLabels, validBundleName, zooEntry } from "./ui.js";
+import { activate, BACKGROUND_FROM_INPUT, PY_LABELS, PY_MEMORY, gpuMemoryHint, memoryModeNote, INPUT_ORIENTATION, PY_ORIENT, PY_ENV, PY_PROBE, buildProbeScript, installCommand, missingPackages, NOT_YET, PROMPTS, RAN, buildPrompt, parsePoints, promptProblem, roiToLps, vistaLabelOptions, REFRESH_PY, ZOO, channelPlan, loadKeysOf, LABEL_NAMES, settingFields, settingOverrides, buildScript, classify, colorFor, judge, labelTable, mapSlices, parseNpy, reorderLabels, validBundleName, zooEntry } from "./ui.js";
 
 function npy(descr, shape, bytes) {
   let header = `{'descr': '${descr}', 'fortran_order': False, 'shape': (${shape.join(", ")}${shape.length === 1 ? "," : ""}), }`;
@@ -1232,4 +1232,95 @@ test("gpuMemoryHint / memoryModeNote: OOM のときだけ案内を足し、低�
   assert.equal(gpuMemoryHint(undefined), "");
   assert.match(memoryModeNote, /softmax/);
   assert.match(memoryModeNote, /ラベルは変わりません/);
+});
+
+// ---------------------------------------------------------------------------
+// 臓器番号の検査と、強度の逆変換の無効化（2026-12-17: 実肺 CT で臓器番号が k×775.2−836.4 に化けた不具合）
+// ---------------------------------------------------------------------------
+const LABELS_PY = `
+import numpy as np
+${PY_LABELS}
+cdef = {str(i): 'x' for i in range(105)}
+ok = np.zeros((4, 5, 6)); ok[1:3, 1:3, 1:3] = 5; ok[3, 3, 3] = 104
+check_label_values(ok, cdef)
+check_label_values(ok, None)
+v = np.full((2, 2, 2), 255.0); check_label_values(v, cdef)            # vista3d が「推論していない所」に使う 255
+check_label_values(np.zeros((0,)), cdef)
+# 化けた値（実測: 0, −61.15, 714.09, 1489.34 …）・小数・負・範囲外・NaN は止まる
+for name, bad in {
+    'scaled': np.array([0.0, -61.15435791, 714.09283447, 1489.34008789]),
+    'fraction': np.array([0.0, 1.5, 2.0]),
+    'negative': np.array([0.0, -1.0, 2.0]),
+    'beyond': np.array([0.0, 5.0, 300.0]),
+    'nan': np.array([0.0, np.nan, 2.0]),
+}.items():
+    try:
+        check_label_values(bad, cdef)
+    except RuntimeError as e:
+        assert str(e).startswith('label-values-corrupt:'), (name, str(e))
+        continue
+    raise SystemExit('accepted a corrupt label volume: ' + name)
+print('ok')
+`;
+
+test("check_label_values accepts integer labels (incl. 255) and stops, without correcting, on scaled / fractional / negative / out-of-range / NaN labels", () => {
+  const r = spawnSync(PYTHON || "python3", ["-I", "-c", LABELS_PY], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^ok/);
+});
+
+// 実際の前処理（バンドルと同じ列）＋ Invertd を、本物の MONAI で。化ける版（正例）と化けない版（対照）の両方で意味を持たせる
+const INVERSE_PY = `
+import warnings; warnings.filterwarnings('ignore')
+import os, tempfile
+import numpy as np, torch, nibabel as nib, monai
+from monai.transforms import (Compose, LoadImaged, EnsureTyped, EnsureChannelFirstd, Orientationd, Spacingd,
+                              NormalizeIntensityd, ScaleIntensityd, Invertd)
+${PY_LABELS}
+rng = np.random.default_rng(0)
+img = rng.normal(-300, 400, (40, 48, 32)).astype(np.float32)
+d0 = tempfile.mkdtemp(); p = os.path.join(d0, 'image.nii.gz')
+nib.save(nib.Nifti1Image(img, np.diag([1.5, 1.5, 2.5, 1.0])), p)
+def run():
+    pre = Compose([LoadImaged(keys='image'), EnsureTyped(keys='image'), EnsureChannelFirstd(keys='image'),
+                   Orientationd(keys='image', axcodes='RAS'), Spacingd(keys='image', pixdim=[1.5, 1.5, 1.5], mode='bilinear'),
+                   NormalizeIntensityd(keys='image', nonzero=True), ScaleIntensityd(keys='image', minv=-1.0, maxv=1.0)])
+    d = pre({'image': p})
+    pred = torch.zeros_like(d['image']); pred[..., 10:30, 10:30, 8:20] = 5; pred[..., 30:40, 20:40, 6:24] = 13
+    want = pred.as_tensor().numpy().copy()
+    d['pred'] = pred
+    out = Invertd(keys='pred', transform=pre, orig_keys='image', nearest_interp=True, to_tensor=True)(d)['pred'].as_tensor().numpy()
+    return out, want
+before, want = run()
+affected = not np.allclose(before, np.rint(before))
+print('monai', monai.__version__, 'affected' if affected else 'unaffected')
+if affected:
+    try:
+        check_label_values(before, None)
+    except RuntimeError as e:
+        assert str(e).startswith('label-values-corrupt:')
+    else:
+        raise SystemExit('the guard missed corrupted labels')
+done = neutralize_intensity_inverse()
+after, want2 = run()
+assert np.allclose(after, np.rint(after)) and set(np.unique(np.rint(after)).tolist()) == {0.0, 5.0, 13.0}, 'labels still differ after the patch: %s' % np.unique(after)[:6]
+if not affected:
+    assert np.array_equal(before, after), 'the patch changed an unaffected result'
+assert (np.rint(after) == 5).sum() > 0 and (np.rint(after) == 13).sum() > 0
+if affected:
+    assert 'NormalizeIntensityd' in done, done
+print('ok', done)
+`;
+const HAS_MONAI = PYTHON && spawnSync(PYTHON, ["-I", "-c", "import monai, torch, nibabel"], { encoding: "utf8" }).status === 0;
+
+// CI（GRAPHY_REQUIRE_MONAI=1）では、MONAI が無いことを「スキップ」で済ませず失敗にする（黙って合格にしない）
+test("MONAI is importable when the environment requires it", { skip: !process.env.GRAPHY_REQUIRE_MONAI && "GRAPHY_REQUIRE_MONAI is not set" }, () => {
+  assert.ok(HAS_MONAI, "GRAPHY_REQUIRE_MONAI=1 but monai / torch / nibabel cannot be imported by GRAPHY_TEST_PYTHON");
+});
+
+test("neutralize_intensity_inverse keeps the label ids through the bundle's preprocessing + Invertd (positive control: unpatched labels are corrupted on affected MONAI)", { skip: !HAS_MONAI && "GRAPHY_TEST_PYTHON with monai, torch and nibabel is not set (unmet)" }, () => {
+  const r = spawnSync(PYTHON, ["-I", "-c", INVERSE_PY], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /ok/);
+  console.log(r.stdout.trim());
 });

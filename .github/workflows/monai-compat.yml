@@ -1,0 +1,52 @@
+# 本物の MONAI で、推論後の臓器番号が壊れないことを確かめる（2026-12-17 の不具合の再発防止）。
+# MONAI は更新のたびに挙動が変わりうるので、週 1 回、最新の版でも回す。公開リポジトリの標準ランナー（無料）。
+name: monai-compat
+
+on:
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths: ["ui.js", "ui.test.mjs", ".github/workflows/monai-compat.yml"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # latest = 今の最新、1.4.0 = Bundle（wholeBody_ct_segmentation など）が宣言している版
+        monai: ["latest", "1.4.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install MONAI (${{ matrix.monai }}) with CPU torch
+        run: |
+          python -m pip install --upgrade pip
+          # torch は MONAI が import できる範囲に固定する（最新の torch は MONAI の import を壊すことがある）
+          python -m pip install "torch==2.8.0" --index-url https://download.pytorch.org/whl/cpu
+          if [ "${{ matrix.monai }}" = "latest" ]; then
+            python -m pip install monai nibabel numpy
+          else
+            python -m pip install "monai==${{ matrix.monai }}" nibabel "numpy<2"
+          fi
+          python -c "import monai, torch; print('monai', monai.__version__, 'torch', torch.__version__)"
+      - name: Test
+        env:
+          GRAPHY_TEST_PYTHON: python
+          # MONAI が使えないときに「黙ってスキップ」して合格にしない
+          GRAPHY_REQUIRE_MONAI: "1"
+        run: node --test
