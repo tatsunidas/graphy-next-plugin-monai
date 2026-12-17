@@ -405,7 +405,72 @@ def root_cause(stderr):
     return lines[-1] if lines else 'unknown error'
 `;
 
-export const PY = PY_ENV + PY_ORIENT + PY_MEMORY + String.raw`
+/**
+ * 返ってきた臓器番号の検査と、強度の逆変換の無効化（実肺 CT の検査で見つかった不具合: 2026-12-17）。
+ * 最近の MONAI では NormalizeIntensityd が逆変換できる部品になり、推論後の Invertd が、画像にだけ掛けた
+ * 「×標準偏差＋平均」を臓器番号の画像にまで掛ける。臓器番号が 0, 1, 2… から 0, −61.15, 714.09… に化け、
+ * SEG の保存が「値が不正か重複」で失敗する。バンドルが宣言する MONAI は 1.4.0 で、そこでは起きない。
+ */
+export const PY_LABELS = String.raw`
+import numpy as np
+
+
+def check_label_values(lab, channel_def=None):
+    """臓器番号は 0 以上の整数のはず。そうでなければ補正せず止める（壊れた結果を黙って使わない）。"""
+    a = np.asarray(lab)
+    if a.size == 0:
+        return
+    if not np.isfinite(a).all():
+        raise RuntimeError('label-values-corrupt: 臓器番号に NaN・無限大があります。結果は使えません')
+    lo, hi = float(a.min()), float(a.max())
+    frac = float(np.max(np.abs(a - np.rint(a))))
+    ids = [int(k) for k in (channel_def or {}) if str(k).lstrip('-').isdigit()]
+    top = max(ids + [255]) if ids else None   # 255 は vista3d が「推論していない所」に使う
+    if frac > 1e-3 or lo < 0 or (top is not None and hi > top):
+        u = np.unique(a)
+        raise RuntimeError('label-values-corrupt: 臓器番号が整数・範囲内ではありません（最小 %.4g・最大 %.4g・整数からのずれ %.4g・値の例 %s）。'
+                           '推論後の逆変換が臓器番号に掛かった可能性があります。結果は使えません'
+                           % (lo, hi, frac, [round(float(x), 3) for x in u[:5]]))
+
+
+INTENSITY_INVERSE_SRC = '''
+def neutralize_intensity_inverse():
+    """
+    強度の部品（NormalizeIntensityd など）の inverse を、値を変えずに痕跡だけ取り除く版に差し替える。
+    Invertd が臓器番号に強度の逆変換を掛けないため。痕跡は残すと、後続の Spacingd・Orientationd の逆で不一致になる。
+    差し替えたクラス名を返す（古い MONAI で逆変換できない部品が無ければ空）。
+    """
+    import inspect
+    try:
+        from monai.transforms import InvertibleTransform, MapTransform
+        import monai.transforms.intensity.array as A
+        import monai.transforms.intensity.dictionary as D
+    except Exception:
+        return []
+
+    def keep_values_array(self, data):
+        self.pop_transform(data)
+        return data
+
+    def keep_values_dict(self, data):
+        d = dict(data)
+        for key in self.key_iterator(d):
+            self.pop_transform(d, key, check=False)   # 痕跡は内側の配列版の部品が積むので、辞書版の id では照合しない
+        return d
+
+    done = []
+    for mod in (A, D):
+        for name, cls in inspect.getmembers(mod, inspect.isclass):
+            if cls.__module__ != mod.__name__ or not issubclass(cls, InvertibleTransform) or 'inverse' not in cls.__dict__:
+                continue
+            cls.inverse = keep_values_dict if issubclass(cls, MapTransform) else keep_values_array
+            done.append(name)
+    return done
+'''
+exec(INTENSITY_INVERSE_SRC)
+`;
+
+export const PY = PY_ENV + PY_ORIENT + PY_MEMORY + PY_LABELS + String.raw`
 B = GRAPHY['bundle']
 OVR = GRAPHY.get('overrides') or {}
 ORIENT = GRAPHY.get('orientation')   # 入力の軸の並びを揃える Bundle だけ（INPUT_ORIENTATION）。無ければ元の格子のまま
@@ -860,7 +925,7 @@ if dropped:
 kw['run_id'] = run_id_of(config)
 # 推論は新しい Python のプロセスで走らせる。monai は import の時点で ignite・itk などの有無を覚えるので、
 # この kernel で入れたパッケージが効くように（この kernel は Bundle の取得と判定にだけ monai を使う）
-RUNNER = '''
+RUNNER = INTENSITY_INVERSE_SRC + '''
 import json, sys
 kw = json.load(open(sys.argv[1], encoding='utf-8'))
 # Bundle 自身の scripts/（vista3d の Vista3dInferer など）を import できるように、Bundle の置き場を先頭に足す
@@ -873,8 +938,11 @@ except Exception:
 if cuda:
     torch.cuda.reset_peak_memory_stats()
 from monai.bundle import run
+neutralized = neutralize_intensity_inverse()
+if neutralized:
+    print('compat: neutralized intensity inverse', neutralized, flush=True)
 run(**kw)
-json.dump({'peakMiB': round(torch.cuda.max_memory_allocated() / 1048576) if cuda else None}, open(sys.argv[2], 'w'))
+json.dump({'peakMiB': round(torch.cuda.max_memory_allocated() / 1048576) if cuda else None, 'intensityInverse': neutralized}, open(sys.argv[2], 'w'))
 '''
 kw_path = os.path.join(work, 'run-args.json')
 peak_path = os.path.join(work, 'run-peak.json')
@@ -900,6 +968,7 @@ if lab.ndim == 4:
     lab = np.argmax(lab, axis=-1)   # チャネルごとの確率・one-hot
 if lab.ndim != 3:
     raise RuntimeError('unexpected-output-shape: ' + str(lab.shape))
+check_label_values(lab, ((meta.get('network_data_format') or {}).get('outputs') or {}).get('pred', {}).get('channel_def'))
 lab = np.rint(lab).astype(np.int32)
 
 # 出力の格子 → 入力の格子（同じなら写すだけ。違えば最近傍で取り直す）
@@ -941,6 +1010,7 @@ json.dump({
     'effectiveError': effective_error,
     'outputSpacing': [round(float(z), 4) for z in o.header.get_zooms()[:3]],
     'compat': dropped,
+    'intensityInverse': run_peak.get('intensityInverse'),
     'runId': kw['run_id'],
     'stages': STAGES,
     'gpu': ({**gpu(), 'peakMiB': run_peak.get('peakMiB')} if gpu() else None),

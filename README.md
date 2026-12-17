@@ -85,6 +85,11 @@ GRAPHY-Next の 2D ビューアから、[MONAI Model Zoo](https://monai.io/model
   有無を表で示し、計算機が実際に使う Python（`sys.executable`）を名指しした `pip install` のコマンド（コピーできる）を出します。
   入れたら［再確認］を押します（本体の再起動は要りません）。通ったあとは、その窓のあいだ事前チェックを省きます。Colab は何も確かめずに通ります。
   Bundle ごとの追加パッケージ（itk など）は Bundle を取ってから分かるので、本処理が止まったときに、同じ枠で名前と Python を示します（入れたらもう一度「実行」）。
+- **臓器番号を壊さない手当てと検査（0.2.3〜）。** 最近の MONAI（1.6.2 で確認）では `NormalizeIntensityd` が逆変換できる部品になり、
+  推論後の `Invertd` が、画像にだけ掛けた「×標準偏差＋平均」を**臓器番号の画像にまで**掛けます（臓器番号が 0, 1, 2… から 0, −61.15, 714.09… に化け、
+  SEG の保存が「値が不正か重複」で失敗する。Bundle が宣言する MONAI 1.4.0 では起きません）。実肺 CT（`wholeBody_ct_segmentation`）で見つかりました。
+  → 推論の前に、強度の部品の逆変換を「値を変えずに痕跡だけ外す」形にします（差し替えたクラス名は結果の `intensityInverse` に記録）。
+  → 返ってきた臓器番号が**整数・0 以上・Bundle の番号の範囲内**でなければ、補正せず `label-values-corrupt` で止めます（壊れた結果を黙って使わない）。
 - PyTorch 2.6 以降の安全な読み込み（`weights_only`）を緩めるのは **MONAI 公式の Bundle だけ**です（任意のリポジトリには許しません）
 - **GPU のメモリが足りない見込みのとき、softmax を省きます（0.2.2〜）。** 104 臓器のモデルなど出力のチャンネルが多いモデルは、推論の出力（チャンネル数 × 画像全体 × float32）が GPU に溜まり、後処理の softmax が同じ大きさをもう 1 つ作ります。Colab の T4 では、全身モデルが 150 枚で約 10.5 GiB、343 枚は約 23 GiB が要り、落ちていました。後処理が `Activationsd(softmax)` の直後に `AsDiscreted(argmax)` を置く設定のときだけ、見積り（出力 × 2 ＋ 余白）が GPU の空きの 9 割に収まらなければ、softmax を切って走らせます（argmax の前の softmax は単調なので、ラベルは同じです。343 枚で完走・ピーク約 12.5 GiB。150 枚の比較では 96 画素の差・平均 Dice 0.99995）。見積りが分からないとき・条件に当たらないモデルは、今までどおりです。使ったときは結果の `memoryMode` に残り、完了の表示にも出ます。失敗したときは、stderr の末尾ではなく元の例外（`OutOfMemoryError` など）を表示します。
 
@@ -95,6 +100,9 @@ npm test
 # 計算機の上のコードも（偽の MONAI で npz → NIfTI → 結果 → 格子の往復）:
 GRAPHY_TEST_PYTHON=/path/to/python [GRAPHY_TEST_PYTHONPATH=<nibabel の場所>] npm test
 ```
+
+MONAI の挙動の変化は、GitHub Actions の `monai-compat`（本物の MONAI の最新と 1.4.0 で、前処理＋`Invertd` の後も臓器番号が変わらないことを確かめる。
+`ui.js` を変える PR と週 1 回）が見張ります。手元では `GRAPHY_TEST_PYTHON` に monai・torch・nibabel のある Python を渡すと同じ検査が走ります（無ければ「未達」としてスキップ）。
 
 実機の確認は GRAPHY-Next の `automator/src/spike/computeMonaiCheck.ts`（1 本・SEG 保存まで）と
 `computeMonaiCatalogCheck.ts`（一覧の全部）。設計は GRAPHY-Next の `fw/remote-compute-design.md` §16〜§18。
