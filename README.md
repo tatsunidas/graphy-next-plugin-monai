@@ -43,6 +43,17 @@ GRAPHY-Next の 2D ビューアから、[MONAI Model Zoo](https://monai.io/model
 
 手順に分岐は無いため、「残さない」ときは確認で［ここで止める］を押したあと、取り消しのスキルを実行します。`plugin:<ツール名>` は、このプラグイン自身の `aiTools` を指します（他のプラグインのツールは指せません）。
 
+## 他のプラグインから使う（0.3.0 以降・本体 0.9.0 以降）
+
+AI オーケストレータ（`vis-ai-orchestrator`）など、**許可した相手のプラグインだけ**が、次のサービスを呼べます（`plugin.json` の `services`・`callableBy`）。利用者が呼び出しの確認で［呼び出す］を押し、画像を計算機へ送る前に、もう一度別の画面で確認が出ます。
+
+| サービス | 能力（契約の版） | 内容 |
+|---|---|---|
+| `segment_organs` | `segmentation.organs`（1.0） | 表示中の CT で、臓器名を指定して分割し、ROI マネージャに表示する。結果は `{ok, model, modelVersion, source, organs[{name, voxels, volumeMl}], notFound[]}`。肺葉は `organs: "肺, 気管"`（`wholeBody_ct_segmentation` で 1 モデルに収まる） |
+| `probe` | `segmentation.organs.probe`（1.0） | 計算機の Python の不足を、画像を送らずに確かめる。`{ok, ready, missing[], python, installCommand}`。環境は書き換えない |
+
+契約の版は MAJOR.MINOR で、**同じ MAJOR の中は項目の追加だけ**です（項目の削除・意味の変更・必須引数の追加は MAJOR を上げます）。
+
 ## 選べるモデル
 
 一覧は Model Zoo（`Project-MONAI/model-zoo` の `models/model_info.json` と各 Bundle の `configs/metadata.json`）から `node scripts/gen-catalog.mjs` で作り直します（`ui.js` の `ZOO`。取得日は画面にも出ます）。

@@ -1555,6 +1555,46 @@ export function segmentUndo(host) {
   return { ok: true, removed, remaining: left.length };
 }
 
+/**
+ * 他のプラグイン（AI オーケストレータ）から呼ばれるサービス（plugin.json の services）。契約 `segmentation.organs` 1.0。
+ * 結果は {ok, model, modelVersion, organs:[{name,voxels,volumeMl}], notFound:[name]} か {ok:false, error}。
+ * 同じ MAJOR（1）の中は項目の追加だけ。項目の削除・意味の変更・必須引数の追加は MAJOR を上げる。
+ */
+export async function segmentOrgans(host, args, o = {}) {
+  const r = await segmentRun(host, args, o);
+  if (!r.ok) return r;
+  const entry = (o.entries ?? ZOO.entries).find((e) => e.name === r.model);
+  return { ...r, modelVersion: entry?.version ?? null, source: "MONAI Model Zoo" };
+}
+
+/**
+ * 計算機の環境確認（画像は送らない）。契約 `segmentation.organs.probe` 1.0。
+ * 結果は {ok:true, ready, missing:[name], python, installCommand} か {ok:false, error}。環境は書き換えない（入れるのは利用者）。
+ */
+export async function probeEnvironment(host) {
+  const r = await host.compute.runJob({ inputs: [], script: buildProbeScript(), timeoutSec: 300 });
+  if (!r.ok) return { ok: false, error: r.cancelled ? "declined" : String(r.error ?? "compute-failed").slice(0, 80) };
+  if (r.status !== "ok") return { ok: false, error: "compute-failed", detail: `${r.errorName ?? ""}`.slice(0, 60) };
+  const raw = await r.readFile("env.json");
+  if (!raw) return { ok: false, error: "no-env" };
+  let env;
+  try {
+    env = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return { ok: false, error: "bad-result" };
+  }
+  const installed = env && typeof env.installed === "object" && env.installed ? env.installed : {};
+  // Colab は環境を本体が整えるので、不足は出さない（installed が空でも「全部不足」にしない）
+  const missing = env.colab ? [] : PROBE_PACKAGES.filter(([dist]) => installed[dist] == null).map(([dist]) => dist);
+  const python = typeof env.python === "string" ? env.python : "";
+  return { ok: true, ready: !env.problem && missing.length === 0, missing, python, installCommand: python ? installCommand(python, missing) : null };
+}
+
+export const services = {
+  segment_organs: async (args, host) => segmentOrgans(host, args),
+  probe: async (args, host) => probeEnvironment(host),
+};
+
 export const aiTools = {
   segment_models: async () => segmentModels(),
   segment_run: async (args, host) => segmentRun(host, args),

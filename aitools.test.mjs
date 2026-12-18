@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { ZOO, AI_MODELS, ORGAN_ALIASES, resolveOrgans, pickModel, keepLabels, volumeMl, segmentModels, segmentRun, segmentUndo, aiTools } from "./ui.js";
+import { ZOO, AI_MODELS, ORGAN_ALIASES, resolveOrgans, pickModel, keepLabels, volumeMl, segmentModels, segmentRun, segmentUndo, aiTools, services, segmentOrgans, probeEnvironment } from "./ui.js";
+import { readFileSync } from "node:fs";
 
 const entry = (name) => ZOO.entries.find((e) => e.name === name);
 const names = (r) => r.labels.map((l) => l.name);
@@ -230,4 +231,84 @@ test("plugin.json の skills[]: 書き込みのツール（segment_run / segment
   const { readFile } = await import("node:fs/promises");
   const manifest = JSON.parse(await readFile(new URL("./plugin.json", import.meta.url), "utf8"));
   for (const s of manifest.skills) assert.ok(s.steps.some((st) => st.kind === "confirm"), s.id);
+});
+
+// ---- 他のプラグインから呼ばれるサービス（services・契約 segmentation.organs 1.0） ----
+const manifest = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
+
+test("services: plugin.json の宣言と実装の名前が一致し、契約の版・呼んでよい相手・本体の版を宣言している", () => {
+  assert.deepEqual(Object.keys(services).sort(), manifest.services.map((s) => s.name).sort());
+  for (const s of manifest.services) {
+    assert.match(s.capability, /^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*){1,3}$/, s.name);
+    assert.match(s.contract, /^\d+\.\d+$/, `${s.name}: 契約は MAJOR.MINOR`);
+    assert.ok(["read", "display", "write"].includes(s.effect), s.name);
+  }
+  assert.deepEqual(manifest.callableBy, ["vis-ai-orchestrator"]);
+  assert.match(manifest.engines.graphy, /^>=0\.9\.0/, "host.plugins を持つ本体（H80）以降");
+  // 実行時に外部計算機を使うので、宣言した effect は write（read・display では host.compute に触れた時点で止まる）
+  assert.equal(manifest.services.find((s) => s.name === "segment_organs").effect, "write");
+  assert.equal(manifest.services.find((s) => s.name === "probe").effect, "write");
+  assert.ok(manifest.permissions.includes("remote-compute"));
+});
+
+test("肺葉＋気管は wholeBody_ct_segmentation の 1 モデルで取れる（肺プラグインが使う臓器名）", () => {
+  const p = pickModel(ZOO.entries, "肺, 気管");
+  assert.equal(p.ok, true, JSON.stringify(p));
+  assert.equal(p.entry.name, "wholeBody_ct_segmentation");
+  assert.deepEqual(p.resolved.labels.map((l) => l.name), [
+    "lung_upper_lobe_left", "lung_lower_lobe_left", "lung_upper_lobe_right", "lung_middle_lobe_right", "lung_lower_lobe_right", "trachea",
+  ]);
+});
+
+test("segment_organs: 正常系 — segment_run と同じ結果に、モデルの版と出所が付く（項目は追加のみ）", async () => {
+  const { host } = fakeHost();
+  const r = await services.segment_organs({ organs: "脾臓, 右腎臓", model: "wholeBody_ct_segmentation" }, host);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.model, "wholeBody_ct_segmentation");
+  assert.equal(r.modelVersion, entry("wholeBody_ct_segmentation").version);
+  assert.equal(r.source, "MONAI Model Zoo");
+  assert.deepEqual(r.organs.map((o) => o.name), ["spleen", "kidney_right"]);
+  assert.ok(r.organs.every((o) => Number.isInteger(o.voxels) && o.voxels > 0 && Number.isFinite(o.volumeMl)));
+  assert.deepEqual(r.notFound, []);
+  // 契約の v1.0 が約束する項目が、削除・改名されていない
+  for (const k of ["ok", "model", "modelVersion", "organs", "notFound"]) assert.ok(k in r, k);
+});
+
+test("segment_organs: 負例 — 画像なし・取り消し・環境不足・未知の臓器は、失敗を値で返し表示も出さない", async () => {
+  const none = fakeHost();
+  none.host.getTargets = () => [];
+  assert.equal((await segmentOrgans(none.host, { organs: "脾臓" })).error, "no-image");
+  const declined = fakeHost({ runJob: async () => ({ ok: false, cancelled: true }) });
+  const d = await services.segment_organs({ organs: "脾臓" }, declined.host);
+  assert.equal(d.ok, false);
+  assert.equal(d.error, "declined");
+  assert.equal(declined.calls.show.length, 0);
+  const unknown = fakeHost();
+  assert.equal((await services.segment_organs({ organs: "ほげ" }, unknown.host)).error, "organ-not-found");
+  assert.equal(unknown.calls.run.length, 0, "未知の臓器では計算機へ何も送らない");
+});
+
+const envJob = (env) => ({ runJob: async (opts) => {
+  assert.deepEqual(opts.inputs, [], "環境確認は画像を送らない");
+  return { ok: true, status: "ok", readFile: async (n) => (n === "env.json" ? new TextEncoder().encode(typeof env === "string" ? env : JSON.stringify(env)) : null) };
+} });
+
+test("probe: 不足は導入コマンド（計算機の sys.executable を名指し）つきで返し、画像は送らない", async () => {
+  const { host } = fakeHost(envJob({ colab: false, python: "/opt/py/bin/python", installed: { torch: "2.3.0", numpy: "1.26.0", monai: null, "pytorch-ignite": null, nibabel: "5.2.0" }, problem: "missing-packages: monai pytorch-ignite" }));
+  const r = await services.probe({}, host);
+  assert.equal(r.ok, true);
+  assert.equal(r.ready, false);
+  assert.deepEqual(r.missing, ["monai", "pytorch-ignite"]);
+  assert.equal(r.installCommand, "/opt/py/bin/python -m pip install monai pytorch-ignite");
+});
+
+test("probe: 揃っていれば ready。Colab は installed が空でも不足にしない。失敗・壊れた結果は error", async () => {
+  const ready = await probeEnvironment(fakeHost(envJob({ colab: false, python: "/p", installed: { torch: "2", numpy: "1", monai: "1", "pytorch-ignite": "0", nibabel: "5" }, problem: null })).host);
+  assert.deepEqual([ready.ready, ready.missing, ready.installCommand], [true, [], null]);
+  const colab = await probeEnvironment(fakeHost(envJob({ colab: true, python: "/usr/bin/python3", installed: {}, problem: null })).host);
+  assert.deepEqual([colab.ready, colab.missing], [true, []]);
+  assert.equal((await probeEnvironment(fakeHost({ runJob: async () => ({ ok: false, cancelled: true }) }).host)).error, "declined");
+  assert.equal((await probeEnvironment(fakeHost({ runJob: async () => ({ ok: true, status: "error", errorName: "X" }) }).host)).error, "compute-failed");
+  assert.equal((await probeEnvironment(fakeHost(envJob("{not json")).host)).error, "bad-result");
+  assert.equal((await probeEnvironment(fakeHost({ runJob: async () => ({ ok: true, status: "ok", readFile: async () => null }) }).host)).error, "no-env");
 });
