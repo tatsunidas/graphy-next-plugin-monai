@@ -1,16 +1,28 @@
 {
   "id": "vis-monai",
   "name": "MONAI Bundle (remote GPU)",
-  "version": "0.2.3",
-  "engines": { "graphy": ">=0.4.0", "os": ["win32", "darwin", "linux"] },
+  "version": "0.3.0",
+  "engines": {
+    "graphy": ">=0.9.0",
+    "os": [
+      "win32",
+      "darwin",
+      "linux"
+    ]
+  },
   "description": "Run a MONAI Bundle segmentation model (spleen, 104 organs, abdominal organs, pancreas, kidney, prostate, brain) on an external GPU such as Google Colab, show the labels in the ROI manager and save them as DICOM SEG. Research use only - not a diagnostic device.",
   "author": "Visionary Imaging Services, Inc.",
   "homepage": "https://github.com/tatsunidas/graphy-next-plugin-monai",
   "license": "MIT",
-  "contributes": ["viewer2d.menu.analysis"],
+  "contributes": [
+    "viewer2d.menu.analysis"
+  ],
   "category": "ai",
   "ui": "ui.js",
-  "permissions": ["remote-compute", "ai-tools"],
+  "permissions": [
+    "remote-compute",
+    "ai-tools"
+  ],
   "aiTools": [
     {
       "name": "segment_models",
@@ -135,5 +147,55 @@
         }
       ]
     }
+  ],
+  "services": [
+    {
+      "name": "segment_organs",
+      "capability": "segmentation.organs",
+      "contract": "1.0",
+      "description": "Segment the named organs on the displayed CT series with a MONAI bundle on an external GPU and show the labels in the ROI manager. The image is sent only after the user approves on a separate screen.",
+      "effect": "write",
+      "timeoutSec": 3600,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "organs": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Organ names separated by commas, Japanese or English (e.g. 肺, trachea, 左腎臓)."
+          },
+          "model": {
+            "type": "string",
+            "enum": [
+              "spleen_ct_segmentation",
+              "wholeBody_ct_segmentation",
+              "swin_unetr_btcv_segmentation",
+              "multi_organ_segmentation",
+              "pancreas_ct_dints_segmentation"
+            ],
+            "description": "Optional. Chosen automatically when omitted."
+          }
+        },
+        "required": [
+          "organs"
+        ]
+      }
+    },
+    {
+      "name": "probe",
+      "capability": "segmentation.organs.probe",
+      "contract": "1.0",
+      "description": "Check the compute endpoint's Python environment without sending any image. Returns the missing packages and the install command to run.",
+      "effect": "write",
+      "timeoutSec": 600,
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ],
+  "callableBy": [
+    "vis-ai-orchestrator"
   ]
 }
