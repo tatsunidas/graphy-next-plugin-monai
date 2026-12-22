@@ -3,7 +3,7 @@
   "name": "MONAI Bundle (remote GPU)",
   "version": "0.3.0",
   "engines": {
-    "graphy": ">=0.9.0",
+    "graphy": ">=0.10.0",
     "os": [
       "win32",
       "darwin",

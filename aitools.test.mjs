@@ -244,7 +244,7 @@ test("services: plugin.json の宣言と実装の名前が一致し、契約の�
     assert.ok(["read", "display", "write"].includes(s.effect), s.name);
   }
   assert.deepEqual(manifest.callableBy, ["vis-ai-orchestrator"]);
-  assert.match(manifest.engines.graphy, /^>=0\.9\.0/, "host.plugins を持つ本体（H80）以降");
+  assert.match(manifest.engines.graphy, /^>=0\.10\.0/, "host.plugins を持つ本体（H80・0.10.0 から）以降");
   // 実行時に外部計算機を使うので、宣言した effect は write（read・display では host.compute に触れた時点で止まる）
   assert.equal(manifest.services.find((s) => s.name === "segment_organs").effect, "write");
   assert.equal(manifest.services.find((s) => s.name === "probe").effect, "write");
