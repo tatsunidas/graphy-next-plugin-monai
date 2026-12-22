@@ -125,4 +125,4 @@ MONAI の挙動の変化は、GitHub Actions の `monai-compat`（本物の MONA
 
 ## ライセンス
 
-MIT（このプラグインのコード）。各 MONAI Bundle のライセンスはそれぞれの Bundle に従います。
+GNU Affero General Public License v3.0 以降（このプラグインのコード。AGPL-3.0-or-later。GRAPHY-Next 本体と同じ。`LICENSE`）。公開済みの 0.3.0 までの版は MIT です。各 MONAI Bundle のライセンスはそれぞれの Bundle に従います。

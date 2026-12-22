@@ -13,7 +13,7 @@
   "description": "Run a MONAI Bundle segmentation model (spleen, 104 organs, abdominal organs, pancreas, kidney, prostate, brain) on an external GPU such as Google Colab, show the labels in the ROI manager and save them as DICOM SEG. Research use only - not a diagnostic device.",
   "author": "Visionary Imaging Services, Inc.",
   "homepage": "https://github.com/tatsunidas/graphy-next-plugin-monai",
-  "license": "MIT",
+  "license": "AGPL-3.0-or-later",
   "contributes": [
     "viewer2d.menu.analysis"
   ],
